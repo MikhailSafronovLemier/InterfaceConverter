@@ -1,0 +1,202 @@
+#include "SettingsHandler.h"
+#include "AuthHandler.h"
+#include <nlohmann/json.hpp>
+#include <iostream>
+
+using json = nlohmann::json;
+
+bool SettingsHandler::sendViaWebSocket(const std::string& action, const std::string& data,
+                                     Response& res, const std::shared_ptr<WebSocketClient>& wsClient) {
+    if (!wsClient || !wsClient->isConnected()) {
+        res.status = 503;
+        res.body = R"({"error": "WebSocket device not available", "retry": true})";
+        return false;
+    }
+    
+    json request = {
+        {"action", action},
+        {"data", data.empty() ? json::object() : json::parse(data)},
+        {"request_id", action + "_" + std::to_string(time(nullptr))}
+    };
+    
+    // Отправляем с обработчиком ответа
+    return wsClient->send(request.dump(), 
+        [&res](const std::string& response) {
+            std::cout << "WebSocket response received: " << response << std::endl;
+            
+            try {
+                // Парсим ответ и устанавливаем статус
+                std::cout << response << std::endl;
+                auto responseJson = json::parse(response);
+                if (responseJson.contains("success") && responseJson["success"] == true) {
+                    res.status = 200;
+                } else {
+                    res.status = 400;
+                }
+                res.body = response;
+            } catch (const std::exception& e) {
+                res.status = 500;
+                res.body = R"({"error": "Invalid JSON response from device"})";
+            }
+        });
+}
+
+void SettingsHandler::handleGetSettings(const Request& req, Response& res, 
+                                      const std::shared_ptr<WebSocketClient>& wsClient) {
+    // Проверка аутентификации
+    auto auth_it = req.headers.find("Authorization");
+    if (auth_it == req.headers.end() || 
+        auth_it->second.find("Bearer ") != 0) {
+        res.status = 401;
+        res.body = R"({"error": "Unauthorized"})";
+        return;
+    }
+    
+    // Просто возвращаем текущие настройки
+    json settings = {
+        {"baud_rate", 9600},
+        {"data_bits", 8},
+        {"stop_bits", 1},
+        {"parity", "none"},
+        {"flow_control", "none"}
+    };
+    
+    res.status = 200;
+    res.body = settings.dump();
+}
+
+void SettingsHandler::handlePostSettings(const Request& req, Response& res,
+                                       const std::shared_ptr<WebSocketClient>& wsClient) {
+    // Проверка аутентификации
+    auto auth_it = req.headers.find("Authorization");
+    if (auth_it == req.headers.end() || 
+        auth_it->second.find("Bearer ") != 0) {
+        res.status = 401;
+        res.body = R"({"error": "Unauthorized"})";
+        return;
+    }
+    
+    sendViaWebSocket("set_rs232_settings", req.body, res, wsClient);
+}
+
+// Новые методы обработки
+void SettingsHandler::handleGetDashboardLogs(const Request& req, Response& res,
+                                           const std::shared_ptr<WebSocketClient>& wsClient) {
+    auto auth_it = req.headers.find("Authorization");
+    if (auth_it == req.headers.end() || auth_it->second.find("Bearer ") != 0) {
+        res.status = 401;
+        res.body = R"({"error": "Unauthorized"})";
+        return;
+    }
+    sendViaWebSocket("get_dashboard_logs", "", res, wsClient);
+}
+
+void SettingsHandler::handleGetDashboard(const Request& req, Response& res,
+                                       const std::shared_ptr<WebSocketClient>& wsClient) {
+    auto auth_it = req.headers.find("Authorization");
+    if (auth_it == req.headers.end() || auth_it->second.find("Bearer ") != 0) {
+        res.status = 401;
+        res.body = R"({"error": "Unauthorized"})";
+        return;
+    }
+    sendViaWebSocket("get_dashboard", "", res, wsClient);
+}
+
+void SettingsHandler::handleGetGatewaySettings(const Request& req, Response& res,
+                                             const std::shared_ptr<WebSocketClient>& wsClient) {
+    auto auth_it = req.headers.find("Authorization");
+    if (auth_it == req.headers.end() || auth_it->second.find("Bearer ") != 0) {
+        res.status = 401;
+        res.body = R"({"error": "Unauthorized"})";
+        return;
+    }
+    sendViaWebSocket("get_gateway_settings", "", res, wsClient);
+}
+
+void SettingsHandler::handlePostGatewaySettings(const Request& req, Response& res,
+                                              const std::shared_ptr<WebSocketClient>& wsClient) {
+    auto auth_it = req.headers.find("Authorization");
+    if (auth_it == req.headers.end() || auth_it->second.find("Bearer ") != 0) {
+        res.status = 401;
+        res.body = R"({"error": "Unauthorized"})";
+        return;
+    }
+    sendViaWebSocket("set_gateway_settings", req.body, res, wsClient);
+}
+
+void SettingsHandler::handleGetNetworkSettings(const Request& req, Response& res,
+                                             const std::shared_ptr<WebSocketClient>& wsClient) {
+    auto auth_it = req.headers.find("Authorization");
+    if (auth_it == req.headers.end() || auth_it->second.find("Bearer ") != 0) {
+        res.status = 401;
+        res.body = R"({"error": "Unauthorized"})";
+        return;
+    }
+    sendViaWebSocket("get_network_settings", "", res, wsClient);
+}
+
+void SettingsHandler::handlePostNetworkSettings(const Request& req, Response& res,
+                                              const std::shared_ptr<WebSocketClient>& wsClient) {
+    auto auth_it = req.headers.find("Authorization");
+    if (auth_it == req.headers.end() || auth_it->second.find("Bearer ") != 0) {
+        res.status = 401;
+        res.body = R"({"error": "Unauthorized"})";
+        return;
+    }
+    sendViaWebSocket("set_network_settings", req.body, res, wsClient);
+}
+
+void SettingsHandler::handlePostSystemPassword(const Request& req, Response& res,
+                                             const std::shared_ptr<WebSocketClient>& wsClient) {
+    auto auth_it = req.headers.find("Authorization");
+    if (auth_it == req.headers.end() || auth_it->second.find("Bearer ") != 0) {
+        res.status = 401;
+        res.body = R"({"error": "Unauthorized"})";
+        return;
+    }
+    sendViaWebSocket("set_system_password", req.body, res, wsClient);
+}
+
+void SettingsHandler::handlePostSystemReboot(const Request& req, Response& res,
+                                           const std::shared_ptr<WebSocketClient>& wsClient) {
+    auto auth_it = req.headers.find("Authorization");
+    if (auth_it == req.headers.end() || auth_it->second.find("Bearer ") != 0) {
+        res.status = 401;
+        res.body = R"({"error": "Unauthorized"})";
+        return;
+    }
+    sendViaWebSocket("system_reboot", "", res, wsClient);
+}
+
+void SettingsHandler::handleGetSystemConfigList(const Request& req, Response& res,
+                                              const std::shared_ptr<WebSocketClient>& wsClient) {
+    auto auth_it = req.headers.find("Authorization");
+    if (auth_it == req.headers.end() || auth_it->second.find("Bearer ") != 0) {
+        res.status = 401;
+        res.body = R"({"error": "Unauthorized"})";
+        return;
+    }
+    sendViaWebSocket("get_config_list", "", res, wsClient);
+}
+
+void SettingsHandler::handlePostSystemConfigSave(const Request& req, Response& res,
+                                               const std::shared_ptr<WebSocketClient>& wsClient) {
+    auto auth_it = req.headers.find("Authorization");
+    if (auth_it == req.headers.end() || auth_it->second.find("Bearer ") != 0) {
+        res.status = 401;
+        res.body = R"({"error": "Unauthorized"})";
+        return;
+    }
+    sendViaWebSocket("save_config", req.body, res, wsClient);
+}
+
+void SettingsHandler::handlePostSystemConfigLoad(const Request& req, Response& res,
+                                               const std::shared_ptr<WebSocketClient>& wsClient) {
+    auto auth_it = req.headers.find("Authorization");
+    if (auth_it == req.headers.end() || auth_it->second.find("Bearer ") != 0) {
+        res.status = 401;
+        res.body = R"({"error": "Unauthorized"})";
+        return;
+    }
+    sendViaWebSocket("load_config", req.body, res, wsClient);
+}
