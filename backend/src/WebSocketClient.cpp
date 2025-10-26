@@ -53,6 +53,9 @@ bool WebSocketClient::connect()
         ws_.handshake(hostport, path_);
         connected_ = true;
         log("Connected OK");
+
+        // УДАЛЕНО: любые тестовые пинги, keep-alive и логика переподключений (их и не было)
+
         return true;
     } catch (const std::exception& e) {
         log("FATAL connect failed: " + std::string(e.what()), "ERROR");
@@ -65,6 +68,7 @@ bool WebSocketClient::connect()
 void WebSocketClient::disconnect()
 {
     connected_ = false;
+    // на случай, если в заголовке остались поля таймера/потока — корректно их гасим:
     reconnectTimer_.cancel();
     if (ws_.is_open()) {
         try { ws_.close(websocket::close_code::normal); } catch (...) {}
@@ -99,4 +103,3 @@ bool WebSocketClient::send(const std::string& message, MessageHandler handler)
         });
     return true;
 }
-

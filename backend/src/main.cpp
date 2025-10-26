@@ -1,6 +1,3 @@
-// Полная упрощённая версия main.cpp (без форков, без keep-alive,
-// однократное подключение к WebSocket при старте; при неудаче — аварийный выход).
-
 #include <iostream>
 #include "Logger.h"
 #include <memory>
@@ -14,6 +11,8 @@
 #include <thread>
 #include <atomic>
 #include <cstdlib>
+#include <algorithm>    // std::remove
+#include <mutex>        // std::mutex для сериализации sendSync
 #include "Server.h"
 #include "Router.h"
 #include "AuthHandler.h"
@@ -29,9 +28,13 @@
 using json = nlohmann::json;
 
 static std::atomic<bool> g_ws_connected{false};
+static std::shared_ptr<WebSocketClient> g_ws_persistent; // держим живым всё время
+static std::mutex g_ws_mutex;                             // сериализация sendSync
+
+// g_auth определяется в AuthHandler.cpp — здесь только объявление
 extern std::shared_ptr<AuthHandler> g_auth;
 
-// ===== Утилиты (оставлены как в проекте) =====
+// ===== Утилиты (как были) =====
 static std::string readFileContent(const std::string& filePath) {
     std::ifstream file(filePath);
     if (!file.is_open()) return "";
@@ -49,23 +52,17 @@ static std::string sanitizePath(const std::string& path) {
     return s;
 }
 
-// ===== Жёсткая инициализация WebSocket: один раз, без ретраев =====
+// ===== Инициализация WebSocket: одно подключение, без ретраев/пингов, ДЕРЖИМ ЖИВЫМ =====
 static bool tryWebSocketConnection() {
     try {
-        auto wsClient = std::make_shared<WebSocketClient>("ws://localhost:4321");
-        bool connected = wsClient->connect();
+        g_ws_persistent = std::make_shared<WebSocketClient>("ws://localhost:4321"); // сохраняем глобально
+        bool connected = g_ws_persistent->connect();
         if (!connected) {
             std::cerr << "FATAL: WebSocket connection to ws://localhost:4321 failed at startup.\n";
             std::terminate();
         }
         std::cout << "WebSocket connected successfully!" << std::endl;
-        try {
-            std::string testResponse = wsClient->sendSync("{\"ping\":true}");
-            std::cout << "WebSocket test response: " << testResponse << std::endl;
-        } catch (const std::exception& e) {
-            std::cerr << "FATAL: WebSocket test failed at startup: " << e.what() << std::endl;
-            std::terminate();
-        }
+        // без тестовых ping
         g_ws_connected = true;
         return true;
     } catch (const std::exception& e) {
@@ -74,38 +71,38 @@ static bool tryWebSocketConnection() {
     }
 }
 
-// (Больше не нужен, но оставлен как заглушка на случай вызовов)
+// Заглушка (оставлена на случай старых вызовов)
 static void websocketKeepAlive() {
-    // removed: no background keep-alive per new requirements
+    // intentionally empty: no background keep-alive or reconnect
 }
 
-// Проксирующая отправка в WS из некоторых маршрутов (без ретраев/кип-алайва)
-static std::string sendWebSocketRequest(const std::string& action, const std::string& data = "") {
-    if (!g_ws_connected.load()) {
-        std::cerr << "FATAL: WebSocket is not connected (should be connected at startup)." << std::endl;
-        std::terminate();
+// Отправка через ПЕРСИСТЕНТНОЕ соединение (сериализация одним мьютексом)
+static std::string sendViaPersistentWs(const std::string& payloadJson) {
+    if (!g_ws_connected.load() || !g_ws_persistent) {
+        throw std::runtime_error("WebSocket persistent client not connected");
     }
+    std::lock_guard<std::mutex> lk(g_ws_mutex);
+    return g_ws_persistent->sendSync(payloadJson);
+}
+
+// Вспомогательная обёртка: сформировать команду {"action":{...}} или принять «плоское» тело
+static std::string sendWebSocketRequest(const std::string& action, const std::string& data = "") {
     try {
-        auto wsClient = std::make_shared<WebSocketClient>("ws://localhost:4321");
-        if (!wsClient->connect()) {
-            std::cerr << "FATAL: WebSocket connect failed in request." << std::endl;
-            std::terminate();
-        }
         std::string message;
         if (data.empty() || data == "null") {
             message = "{\"" + action + "\":{}}";
         } else {
-            message = data; // eap-tls требует «плоский» объект — оставляем как есть
+            // для eap-tls/других эндпоинтов тело приходит плоским JSON — отправляем как есть
+            message = data;
         }
-        std::string response = wsClient->sendSync(message);
-        return response;
+        return sendViaPersistentWs(message);
     } catch (const std::exception& e) {
         std::cerr << "FATAL: WebSocket request failed: " << e.what() << std::endl;
         std::terminate();
     }
 }
 
-// ===== Обработчики сигналов (без надзирателя) =====
+// ===== Обработчики сигналов =====
 static void signalHandler(int signum) {
     std::cout << "Signal " << signum << " received, exiting.\n";
     std::exit(signum);
@@ -124,12 +121,14 @@ int main() {
 
         std::cout << "Initializing WebSocket connection..." << std::endl;
 
-        // Одно подключение на старте
+        // Одно подключение на старте (без тестовых пингов), держим живым через g_ws_persistent
         (void)tryWebSocketConnection();
 
+        // Единый экземпляр AuthHandler — и в глобальный g_auth для валидации токенов
         auto authHandler     = std::make_shared<AuthHandler>();
-        auto settingsHandler = std::make_shared<SettingsHandler>();
+        g_auth = authHandler;
 
+        auto settingsHandler = std::make_shared<SettingsHandler>();
         auto router = std::make_shared<Router>();
 
         // --- Auth ---
@@ -146,76 +145,79 @@ int main() {
                 authHandler->handleChangePassword(req, res);
             });
 
-        // --- Dashboard (если используется в UI) ---
+        // --- Dashboard ---
+        // В вашей правке вы хотите тянуть RS232-настройки при GET /api/dashboard.
+        // Передаём РЕАЛЬНЫЙ WS-клиент (НЕ nullptr), чтобы SettingsHandler сходил в WS.
         router->addRoute("GET", "/api/dashboard",
             [settingsHandler](const Request& req, Response& res) {
-                settingsHandler->handleGetDashboard(req, res, nullptr);
+                settingsHandler->handleGetSettings(req, res, g_ws_persistent);
+                std::cout << "try to get RS232 settings " << std::endl;
             });
+
         router->addRoute("GET", "/api/dashboard/logs",
             [settingsHandler](const Request& req, Response& res) {
-                settingsHandler->handleGetDashboardLogs(req, res, nullptr);
+                settingsHandler->handleGetDashboardLogs(req, res, g_ws_persistent);
             });
 
         // --- Network settings ---
         router->addRoute("GET", "/api/settings/network",
             [settingsHandler](const Request& req, Response& res) {
-                settingsHandler->handleGetNetworkSettings(req, res, nullptr);
+                settingsHandler->handleGetNetworkSettings(req, res, g_ws_persistent);
             });
         router->addRoute("POST", "/api/settings/network",
             [settingsHandler](const Request& req, Response& res) {
-                settingsHandler->handlePostNetworkSettings(req, res, nullptr);
+                settingsHandler->handlePostNetworkSettings(req, res, g_ws_persistent);
             });
 
-        // --- RS232 settings (в SettingsHandler это handleGetSettings/handlePostSettings) ---
+        // --- RS232 settings ---
         router->addRoute("GET", "/api/settings/rs232",
             [settingsHandler](const Request& req, Response& res) {
-                settingsHandler->handleGetSettings(req, res, nullptr);
+                settingsHandler->handleGetSettings(req, res, g_ws_persistent);
             });
         router->addRoute("POST", "/api/settings/rs232",
             [settingsHandler](const Request& req, Response& res) {
-                settingsHandler->handlePostSettings(req, res, nullptr);
+                settingsHandler->handlePostSettings(req, res, g_ws_persistent);
             });
 
         // --- Gateway settings ---
         router->addRoute("GET", "/api/settings/gateway",
             [settingsHandler](const Request& req, Response& res) {
-                settingsHandler->handleGetGatewaySettings(req, res, nullptr);
+                settingsHandler->handleGetGatewaySettings(req, res, g_ws_persistent);
             });
         router->addRoute("POST", "/api/settings/gateway",
             [settingsHandler](const Request& req, Response& res) {
-                settingsHandler->handlePostGatewaySettings(req, res, nullptr);
+                settingsHandler->handlePostGatewaySettings(req, res, g_ws_persistent);
             });
 
         // --- System config list/save/load ---
         router->addRoute("GET", "/api/system/config/list",
             [settingsHandler](const Request& req, Response& res) {
-                settingsHandler->handleGetSystemConfigList(req, res, nullptr);
+                settingsHandler->handleGetSystemConfigList(req, res, g_ws_persistent);
             });
         router->addRoute("POST", "/api/system/config/save",
             [settingsHandler](const Request& req, Response& res) {
-                settingsHandler->handlePostSystemConfigSave(req, res, nullptr);
+                settingsHandler->handlePostSystemConfigSave(req, res, g_ws_persistent);
             });
         router->addRoute("POST", "/api/system/config/load",
             [settingsHandler](const Request& req, Response& res) {
-                settingsHandler->handlePostSystemConfigLoad(req, res, nullptr);
+                settingsHandler->handlePostSystemConfigLoad(req, res, g_ws_persistent);
             });
 
         // --- System reboot ---
         router->addRoute("POST", "/api/system/reboot",
             [settingsHandler](const Request& req, Response& res) {
-                settingsHandler->handlePostSystemReboot(req, res, nullptr);
+                settingsHandler->handlePostSystemReboot(req, res, g_ws_persistent);
             });
 
-        // --- EAP-TLS configure (специальный плоский формат) ---
+        // --- EAP-TLS configure (плоское тело) — прокси в WS (оставлено как было) ---
         router->addRoute("POST", "/api/network/eap-tls/configure",
             [](const Request& req, Response& res) {
                 res.status = 200;
                 res.headers["Content-Type"] = "application/json";
-                // Плоское тело — без обёртки команды
                 res.body = sendWebSocketRequest("eap-tls", req.body);
             });
 
-        // --- Запуск HTTP-сервера ---
+        // Запуск HTTP-сервера
         auto server = std::make_shared<Server>(router, 8089, "");
         std::cout << "==========================================" << std::endl;
         std::cout << "RS Gateway server started on port 8089" << std::endl;
